@@ -230,8 +230,7 @@ def build(
             threads=threads,
         )
     finally:
-        # The lease is stopped by the caller (the job loop) once proofs.answer() has run, so the
-        # heartbeat stays alive through the proof upload.
+        # The caller keeps the heartbeat alive through proof upload and submission.
         progress.close()
     lease.renew()  # the last renewal before the result is submitted
     manifest = _verify(files, sums, revision)

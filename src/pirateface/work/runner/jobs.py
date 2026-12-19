@@ -5,6 +5,7 @@ import sys
 
 from pirateface import ui
 from pirateface._internal.skip import kept_files
+from pirateface.client import api
 from pirateface.config import API, TORRENT_OVERSIZE_MESSAGE, flag
 from pirateface.seed import hybrid, proofs, user
 from pirateface.work import build, checkpoint, site, source, state
@@ -30,6 +31,25 @@ def _release(key, job, post=None):
     return False
 
 
+def _reconcile(job, name, infohash):
+    """A public listing can prove availability, never who got credit for it."""
+    record = api.torrent_status(infohash)
+    repo = job["repoId"]
+    if (
+        isinstance(record, dict)
+        and record.get("infohash") == infohash
+        and record.get("repo") == repo
+        and record.get("revision") == job["revision"]
+        and record.get("status") == "approved"
+    ):
+        print(f"    Found matching listing: {API}/{repo} ({infohash}); worker credit unknown.")
+        state.clear(name, files=True)
+        return True
+    print(f"Submission unconfirmed for {repo} ({infohash}); lease ended. Keeping hashes for reuse.", file=sys.stderr)
+    state.clear(name, files=False)
+    return False
+
+
 def _process_job(
     job,
     key,
@@ -42,6 +62,7 @@ def _process_job(
     fresh=False,
     threads=1,
     post=None,
+    submission=None,
 ):
     files = kept_files(job["files"])
     skipped = len(job["files"]) - len(files)
@@ -72,10 +93,10 @@ def _process_job(
         plen = hybrid.piece_length(total)
         saved = checkpoint.load_progress(job, plen, not flag("PF_NO_BLOCK_PROOFS"), name)
 
-        def _attempt(saved_checkpoint):
-            with proofs.sidecar(checkpoint.blocks_path(name)) as blocks:
-                lease = Lease(key, job["leaseId"], total, name)
-                try:
+        for attempt in range(2):
+            lease = Lease(key, job["leaseId"], total, name, post=post)
+            try:
+                with proofs.sidecar(checkpoint.blocks_path(name)) as blocks:
                     data, manifest, infohash = build.build(
                         job,
                         key,
@@ -84,35 +105,33 @@ def _process_job(
                         blocks,
                         max_download_rate,
                         connections,
-                        saved=saved_checkpoint,
+                        saved=saved,
                         lease=lease,
                         threads=threads,
                     )
                     if user.torrent_oversize(len(data)):
                         raise WorkError(f"{job['repoId']}: {TORRENT_OVERSIZE_MESSAGE}")
                     block_proofs = proofs.answer(key, data, blocks)
-                    return data, manifest, infohash, block_proofs
-                finally:
-                    # The heartbeat stays alive through proofs.answer(), then the job loop stops it.
-                    lease.stop()
-
-        try:
-            data, manifest, infohash, block_proofs = _attempt(saved)
-        except (ValueError, RuntimeError) as e:
-            # A checkpoint that does not check out (corrupt block hashes, an unrestorable SHA-256 state)
-            # is discarded rather than aborting the run: rebuild from scratch. A save failure (OSError) is
-            # not a checkpoint failure: it passes straight through to the local-failure arm, which releases
-            # the lease but keeps the checkpoint for the next run.
-            if not any(saved):
-                raise
-            print(f"    Discarded unusable checkpoint ({e}); rebuilding from scratch.")
-            # The sidecar is closed by _attempt's `with` block before this unlinks it, so clearing
-            # files cannot leave an open handle pointing at an unlinked path.
-            checkpoint.clear_files(name)
-            data, manifest, infohash, block_proofs = _attempt(([], None))
+            except (ValueError, RuntimeError) as e:
+                if attempt or not any(saved):
+                    raise
+                # Retry a corrupt checkpoint once, after closing the sidecar. Never replay a POST here.
+                print(f"    Discarded unusable checkpoint ({e}); rebuilding from scratch.")
+                checkpoint.clear_files(name)
+                saved = ([], None)
+            else:
+                lease.note(0)  # Check for a lost lease during proof upload.
+                # A timeout or crash can hide a successful submission. Save its identity before POST.
+                state.save(job, name, submission=infohash)
+                status, answer = site.complete(key, job["leaseId"], data, manifest, block_proofs, post=post)
+                break
+            finally:
+                lease.stop()
     except WorkUnreachable:
         raise
     except (WorkError, user.SeedError) as e:
+        if isinstance(e, LeaseLost) and submission:
+            return _reconcile(job, name, submission)
         state.clear(name, files=not isinstance(e, LeaseLost))
         _release(key, job, post=post)
         raise
@@ -124,7 +143,12 @@ def _process_job(
         with contextlib.suppress(Exception):
             _release(key, job, post=post)
         raise
-    status, answer = site.complete(key, job["leaseId"], data, manifest, block_proofs, post=post)
+    return _result(job, key, name, infohash, status, answer, post)
+
+
+def _result(job, key, name, infohash, status, answer, post):
+    if status == 410:
+        return _reconcile(job, name, infohash)
     if site.transient(status):
         # The job is fully hashed at this point and its checkpoint is kept, so the next loop turn
         # resumes the lease and submits again without re-downloading anything: say that phase, and
@@ -229,6 +253,8 @@ def _resume_once(
         state.clear(name)
         raise
     status, answer = site.renew(key, saved["leaseId"], name=name, post=post)
+    if status in {404, 410} and saved.get("submission"):
+        return _reconcile(saved["job"], name, saved["submission"])
     if status in {401, 403, 404, 410}:
         state.clear(name, files=False)  # keep finished-file and piece checkpoints for a later lease
         reason = "expired" if status == 410 else f"could not be renewed ({status})"
@@ -240,5 +266,14 @@ def _resume_once(
         raise user.SeedError(f"could not resume lease ({status}): {_said(answer, 'request failed')}")
     print(f"Resuming {saved['job'].get('repoId', 'saved job')}.")
     return _process_job(
-        saved["job"], key, trackers, name, max_bytes, max_download_rate, connections, threads=threads, post=post
+        saved["job"],
+        key,
+        trackers,
+        name,
+        max_bytes,
+        max_download_rate,
+        connections,
+        threads=threads,
+        post=post,
+        submission=saved.get("submission"),
     )

@@ -5,6 +5,7 @@ work/checkpoint.py; importers use that module directly."""
 import contextlib
 import json
 import os
+import re
 
 from pirateface.work.checkpoint import _path, _write, clear_files
 
@@ -41,6 +42,10 @@ def _problem(state):
     lease = state.get("leaseId")
     if not isinstance(lease, str) or not lease:
         return "it has no string leaseId"
+    if "submission" in state:
+        digest = state["submission"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{40}", digest):
+            return "invalid submission infohash"
     job = state.get("job")
     if not isinstance(job, dict):
         return "job is missing or not an object"
@@ -128,8 +133,11 @@ def lock(name=None):
         os.close(fd)
 
 
-def save(job, name=None):
-    _write(_path(name), {"leaseId": job["leaseId"], "job": job})
+def save(job, name=None, *, submission=None):
+    saved = {"leaseId": job["leaseId"], "job": job}
+    if submission is not None:
+        saved["submission"] = submission
+    _write(_path(name), saved)
 
 
 def clear(name=None, files=False):

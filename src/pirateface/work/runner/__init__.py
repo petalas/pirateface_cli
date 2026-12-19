@@ -13,6 +13,7 @@ from pirateface.config import API
 from pirateface.seed import user
 from pirateface.work import checkpoint, site, state
 from pirateface.work.errors import LeaseHeld, Oversize, WorkError, WorkUnreachable
+from pirateface.work.renewal import submission_wait
 from pirateface.work.runner.jobs import _resume_once, _work_once
 
 WORK_BACKOFF_MIN = 30  # the first pause after a failed lease poll or a failed job; doubles to the cap
@@ -67,6 +68,7 @@ class Outcome:
     sleep: float | None = None  # seconds to sleep before acting; the schedule, before the clock spreads it
     spread: bool = False  # the real clock waits this pause +/- JITTER; a caller-supplied sleep sees the schedule
     stderr: bool = False  # True prints the message to stderr
+    renew_submission: bool = False  # a deliberate wait for a lease to lapse must never refresh it
 
 
 def _spread(seconds):
@@ -95,9 +97,7 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     passing none of them changes nothing. They are resolved at call time rather than bound as defaults, so a test
     that patches api.trackers or site.request still sees its patch.
 
-    What the seam does not cover: once a job is leased, its heartbeat (renewal.Lease), the build and the block
-    proofs call the API directly, so a test that scripts a 200 job would still reach the network. The cases in
-    tests/runner.py stop at the poll boundary for that reason."""
+    A leased job's Hub reads, block proofs and public listing lookup still use the network."""
     post = site.request if post is None else post
     # A caller-supplied sleep records the schedule. The real clock spreads failure pauses; lease-lapse
     # and idle waits stay exact because their Outcome.spread is false. sleep itself is left as given:
@@ -194,6 +194,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
             message=message,
             sleep=pause,
             spread=not lapse,
+            renew_submission=not lapse,
             stderr=True,
         )
     except (OSError, RuntimeError) as e:
@@ -237,7 +238,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
         return Outcome(
             NextAction.RETRY,
             LoopState(None, backoff.escalate()),
-            message=f"Job not listed. Taking the next job in about {backoff.seconds} s.",
+            message=f"Listing not confirmed. Taking the next job in about {backoff.seconds} s.",
             sleep=backoff.seconds,
             spread=True,
             stderr=True,
@@ -272,7 +273,9 @@ def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, 
             print(outcome.message, file=sys.stderr if outcome.stderr else None)
         if outcome.sleep is not None:
             wait = _spread(outcome.sleep) if clock and outcome.spread else outcome.sleep
-            sleep(wait)
+            pending = outcome.state.pending if outcome.renew_submission else None
+            with submission_wait(key, pending, args.name, post):
+                sleep(wait)
         if outcome.action is NextAction.EXIT:
             return outcome.exit_code
         loop = outcome.state
