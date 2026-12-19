@@ -8,7 +8,7 @@ from pirateface._internal.skip import kept_files
 from pirateface.client import api
 from pirateface.config import API, TORRENT_OVERSIZE_MESSAGE, flag
 from pirateface.seed import hybrid, proofs, user
-from pirateface.work import build, checkpoint, site, source, state
+from pirateface.work import build, checkpoint, control, site, source, state
 from pirateface.work.errors import LeaseHeld, LeaseLost, Oversize, WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 from pirateface.work.runner.helpers import _job_size, _said
@@ -67,6 +67,8 @@ def _process_job(
     submission=None,
     keep=None,
 ):
+    lane = control.current.get()
+    lane.publish("verifying", job["repoId"])
     files = kept_files(job["files"])
     skipped = len(job["files"]) - len(files)
     job = {**job, "files": files}
@@ -77,7 +79,8 @@ def _process_job(
             ("files", str(len(files)) + (f" (skipped {skipped})" if skipped else "")),
             ("size", ui.gb(total)),
             ("leased", job["repoId"]),
-        ]
+        ],
+        stream=sys.stdout,
     )
     try:
         if not files:
@@ -94,6 +97,7 @@ def _process_job(
                 print("Could not confirm lease release; keeping the checkpoint.", file=sys.stderr)
             raise
         plen = hybrid.piece_length(total)
+        lane.publish("hashing", job["repoId"])
         saved = checkpoint.load_progress(job, plen, not flag("PF_NO_BLOCK_PROOFS"), name)
 
         for attempt in range(2):
@@ -110,11 +114,13 @@ def _process_job(
                         connections,
                         saved=saved,
                         lease=lease,
+                        report=lane.progress,
                         threads=threads,
                         keep=keep,
                     )
                     if user.torrent_oversize(len(data)):
                         raise WorkError(f"{job['repoId']}: {TORRENT_OVERSIZE_MESSAGE}")
+                    lane.publish("submitting", job["repoId"])
                     block_proofs = proofs.answer(key, data, blocks)
             except (ValueError, RuntimeError) as e:
                 if attempt or not any(saved):
@@ -157,7 +163,8 @@ def _process_job(
         # the status, so "the site could not be reached" is not the whole story (#410).
         raise WorkUnreachable(
             f"could not submit the finished job for {job['repoId']} (HTTP {status}): "
-            f"{_said(answer, 'the site could not be reached')}; the hashed work is kept and submitted again"
+            f"{_said(answer, 'the site could not be reached')}; the hashed work is kept and submitted again",
+            status=status,
         )
     # A 200 body answers only when the site served the request: ok with a known status and no error key.
     # Anything else (empty or non-dict body, error key, unexpected status) is not listed.
@@ -169,11 +176,13 @@ def _process_job(
         and answer.get("status") in ("approved", "already_listed", "pending")
     ):
         state.clear(name, files=True)
+        if answer["status"] == "pending":
+            lane.publish("pending", job["repoId"])
         # already_listed: the same files are listed under another infohash, which the site returns.
         if answer.get("status") == "already_listed":
             print(f"    Already listed: {API}/{job['repoId']} ({answer.get('infohash', '')})")
         else:
-            ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)])
+            ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)], stream=sys.stdout)
         if keep is not None:
             other = answer["status"] == "already_listed" and (answer.get("infohash") or infohash) != infohash
             keep.refused(infohash) if other else keep.finish()  # a torrent the site does not list has no swarm to seed
@@ -213,6 +222,7 @@ def _work_once(
 ):
     """Take one new job. Returns None if none was queued, else True if listed, False if refused."""
     options = {"threads": threads, "post": post, "keep": keep}
+    control.current.get().publish("polling")
     status, job = site.lease(key, name, max_bytes, post=post)
     if status == 204:
         return None
@@ -232,10 +242,10 @@ def _work_once(
             return resumed
         if lease_id is None:
             # 409 without a lease this client can name: nothing to wait out, so keep the shared curve.
-            raise WorkUnreachable(f"lease refused (409): {_said(job, 'lease already held')}")
+            raise WorkUnreachable(f"lease refused (409): {_said(job, 'lease already held')}", status=status)
         raise LeaseHeld(f"lease refused (409): {_said(job, 'lease already held')}; no checkpoint here names it")
     if site.transient(status):
-        raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}")
+        raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}", status=status)
     if status != 200:
         raise user.SeedError(f"lease refused ({status}): {_said(job, 'request failed')}")
     return _process_job(job, key, trackers, name, max_bytes, max_download_rate, connections, fresh=True, **options)
@@ -255,6 +265,7 @@ def _resume_once(
     keep=None,
 ):
     """Renew and process the saved job. Returns None if the saved lease expired."""
+    control.current.get().publish("resuming", saved["job"]["repoId"])
     saved = {**saved, "job": {**saved["job"], "files": kept_files(saved["job"]["files"])}}
     try:
         _job_size(saved["job"], max_bytes)
@@ -270,7 +281,7 @@ def _resume_once(
         print(f"Saved lease checkpoint {state.lease_path(name)} {reason}; taking a new job.", file=sys.stderr)
         return None
     if site.transient(status):
-        raise WorkUnreachable(_said(answer, f"lease renewal failed ({status})"))
+        raise WorkUnreachable(_said(answer, f"lease renewal failed ({status})"), status=status)
     if status != 200:
         raise user.SeedError(f"could not resume lease ({status}): {_said(answer, 'request failed')}")
     print(f"Resuming {saved['job'].get('repoId', 'saved job')}.")

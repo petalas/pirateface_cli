@@ -12,7 +12,7 @@ from typing import Any
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import user
-from pirateface.work import checkpoint, site, state
+from pirateface.work import checkpoint, control, site, state
 from pirateface.work.errors import LeaseHeld, Oversize, WorkError, WorkUnreachable
 from pirateface.work.renewal import submission_wait
 from pirateface.work.runner.jobs import _resume_once, _work_once
@@ -96,7 +96,7 @@ def _consent(seeding=False):
         raise user.SeedError("not started")
 
 
-def run(args, *, post=None, sleep=None, trackers_of=None):
+def run(args, *, post=None, sleep=None, trackers_of=None, events=None):
     """Run the loop. post, sleep and trackers_of are the three things a test needs to hold: every site call the
     loop itself makes goes through post(path, key, body, timeout), every pause goes through sleep(seconds), and
     the tracker list comes from trackers_of(key) instead of a request. The defaults are what production uses, so
@@ -126,7 +126,7 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     max_bytes = None if args.max_size is None else args.max_size * 1024**3
     max_download_rate = None if args.max_download_rate is None else args.max_download_rate * 1_000_000
     try:
-        with state.lock(args.name), _keeper(args) as keep:
+        with state.lock(args.name), control.running(args.name, events), _keeper(args) as keep:
             return _run_locked(
                 args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock, keep=keep
             )
@@ -148,6 +148,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
     """Run one poll and turn its result into the next typed verdict. Exits via sys.exit on the failure paths
     exactly as the loop always has; the loop owns the sleep and the print."""
     backoff = loop.backoff
+    lane = control.current.get()
     try:
         if loop.pending:
             listed = _resume_once(
@@ -166,7 +167,6 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
                 # The site answered, so the site is not unreachable: this saved lease cannot be kept
                 # (expired, refused, or not renewable). Reset the pause before asking for the next job.
                 return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
-            loop = LoopState(None, backoff)
         else:
             listed = _work_once(
                 key,
@@ -179,7 +179,22 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
                 post=post,
                 keep=keep,
             )
-    except LeaseHeld as e:
+    except (WorkError, OSError, RuntimeError, user.SeedError) as e:
+        outcome = _failure(args, backoff, e)
+        error = {LeaseHeld: "lease_held", Oversize: "oversize", WorkUnreachable: "unreachable"}
+        lane.publish(
+            "retrying",
+            lane.repo,
+            delay=outcome.sleep,
+            error=error.get(type(e), "work_failed"),
+            status=409 if isinstance(e, LeaseHeld) else e.status,
+        )
+        return outcome
+    return _result(args, lane, backoff, listed)
+
+
+def _failure(args, backoff, e):
+    if isinstance(e, LeaseHeld):
         if args.once:
             sys.exit(f"error: {e}")
         # A lease poll may count as activity, so retrying inside the lapse can hold the lease open forever: wait
@@ -192,7 +207,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
             sleep=LEASE_HELD_PAUSE,
             stderr=True,
         )
-    except (WorkUnreachable, Oversize) as e:
+    if isinstance(e, (WorkUnreachable, Oversize)):
         try:
             pending = state.load(args.name)
         except OSError as state_error:
@@ -216,11 +231,11 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
             renew_submission=not lapse,
             stderr=True,
         )
-    except (OSError, RuntimeError) as e:
+    if isinstance(e, (OSError, RuntimeError)):
         # A local failure (disk full, unreadable files): the lease is already released, the checkpoint is
         # kept; a traceback would only hide the cause. Run `pf work` again once the machine is back.
         sys.exit(f"error: {e}")
-    except WorkError as e:
+    if isinstance(e, WorkError):
         if args.once:
             sys.exit(f"error: {e}")
         # The lease is cleared and given back on a best-effort release, so the site may offer the same
@@ -234,11 +249,12 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
             spread=True,
             stderr=True,
         )
-    except user.SeedError as e:
-        sys.exit(
-            f"error: {e}. The lease lapses after 10 minutes without renewal; the request then returns to the queue."
-        )
+    sys.exit(f"error: {e}. The lease lapses after 10 minutes without renewal; the request then returns to the queue.")
+
+
+def _result(args, lane, backoff, listed):
     if listed is None:
+        lane.publish("idle", delay=None if args.once else args.idle)
         if args.once:
             return Outcome(
                 NextAction.EXIT, LoopState(None, backoff.reset()), message="No work is queued right now.", exit_code=0
@@ -250,6 +266,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
             sleep=args.idle,
         )
     if listed is False:
+        lane.publish("unconfirmed", lane.repo, delay=None if args.once else backoff.seconds)
         if args.once:
             return Outcome(NextAction.EXIT, LoopState(None, backoff.reset()), exit_code=1)
         # A clean run that did not list the job (a refused complete, an expired saved lease): the site
@@ -263,6 +280,8 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
             stderr=True,
         )
     # A listed job answered the site: the pause resets.
+    if lane.phase != "pending":
+        lane.publish("listed", lane.repo)
     if args.once:
         return Outcome(NextAction.EXIT, LoopState(None, backoff.reset()), exit_code=0)
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))

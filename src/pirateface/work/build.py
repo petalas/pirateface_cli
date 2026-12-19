@@ -127,6 +127,7 @@ def build(
     *,
     saved=None,
     lease=None,
+    report=None,
     threads=1,
     keep=None,
 ):
@@ -163,10 +164,14 @@ def build(
     def on_read(n):
         with progress_lock:
             lease.note(n)
+            if report:
+                report(lease.done, total)
             progress.update(n)
 
     def on_reuse(n):
         lease.note(n)
+        if report:
+            report(lease.done, total)
         ui.work_reuse(progress, n)
 
     def on_end(path, digest, size):

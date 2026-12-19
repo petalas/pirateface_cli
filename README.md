@@ -86,6 +86,16 @@ When `pf smart-seed` restarts, libtorrent first checks the completed torrents it
 
 Run `pf <command> --help` for every flag.
 
+### Monitor a worker
+
+```bash
+pf work --name box-1 --log-json   # write JSON events to stdout and human messages to stderr
+pf work --status                  # run in another terminal to see local workers
+pf work --status --name box-1 --json
+```
+
+Status reads the local checkpoint directory. It needs no account key or network access. Status shows the last known phase, progress, retry delay and outcome for each worker that has run this version. A stopped worker keeps its last snapshot. JSON output omits lease IDs, account keys and server messages.
+
 ## Seeding what you build
 
 `pf work --seed --budget 500G` keeps the files of each model it builds and seeds them while the next one is built. They go into the Smart Seeding directory (`--dir PATH` to choose it). To seed them again, restart the command, or stop it and run `pf smart-seed` on the same `--dir`.
