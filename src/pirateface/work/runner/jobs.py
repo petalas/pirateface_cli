@@ -32,22 +32,22 @@ def _release(key, job, post=None):
 
 
 def _reconcile(job, name, infohash):
-    """A public listing can prove availability, never who got credit for it."""
+    """A public listing confirms availability, never which worker got credit."""
     record = api.torrent_status(infohash)
     repo = job["repoId"]
-    if (
+    listed = (
         isinstance(record, dict)
         and record.get("infohash") == infohash
         and record.get("repo") == repo
         and record.get("revision") == job["revision"]
         and record.get("status") == "approved"
-    ):
+    )
+    if listed:
         print(f"    Found matching listing: {API}/{repo} ({infohash}); worker credit unknown.")
-        state.clear(name, files=True)
-        return True
-    print(f"Submission unconfirmed for {repo} ({infohash}); lease ended. Keeping hashes for reuse.", file=sys.stderr)
-    state.clear(name, files=False)
-    return False
+    else:
+        print(f"Submission unconfirmed for {repo} ({infohash}); keeping hashes for reuse.", file=sys.stderr)
+    state.clear(name, files=listed)
+    return listed
 
 
 def _process_job(
@@ -143,10 +143,6 @@ def _process_job(
         with contextlib.suppress(Exception):
             _release(key, job, post=post)
         raise
-    return _result(job, key, name, infohash, status, answer, post)
-
-
-def _result(job, key, name, infohash, status, answer, post):
     if status == 410:
         return _reconcile(job, name, infohash)
     if site.transient(status):
