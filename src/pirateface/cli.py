@@ -459,6 +459,9 @@ def _main():
         help="discard this worker's saved piece and file hashes; the lease is kept",
     )
     w.add_argument(
+        "--drain", action="store_true", help="stop the local worker selected by --name after its current job"
+    )
+    w.add_argument(
         "--name",
         type=_work_name,
         help="optional label shown next to your account name on the rescue board (1 to 24 letters, digits, . _ -)",
@@ -579,6 +582,16 @@ def _main():
 
     if args.cmd == "origin":
         return origin.run(args)
+
+    if args.cmd == "work" and args.drain:
+        from pirateface.work import drain
+
+        if args.once or args.clear_progress or args.allowance or args.json:
+            sys.exit("error: use --drain alone or with --name")
+        try:
+            return drain.request(args.name)
+        except OSError as e:
+            sys.exit(f"error: could not request a drain: {e}")
 
     if args.cmd == "work":
         if args.json and not args.allowance:

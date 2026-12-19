@@ -4,6 +4,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import partial
 from typing import Any
 
 from pirateface.client import api
@@ -85,7 +86,6 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     proofs call the API directly, so a test that scripts a 200 job would still reach the network. The cases in
     tests/runner.py stop at the poll boundary for that reason."""
     post = site.request if post is None else post
-    sleep = time.sleep if sleep is None else sleep
     trackers_of = api.trackers if trackers_of is None else trackers_of
     user.YES = args.yes
     try:
@@ -223,13 +223,25 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
 
 
 def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post, sleep):
+    from pirateface.work import drain
+
     try:
-        pending = state.load(args.name)
+        with drain.running(args.name) as requested:
+            idle = partial(drain.wait, requested=requested) if sleep is None else sleep
+            retry = time.sleep if sleep is None else sleep
+            return _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested)
     except OSError as e:
         sys.exit(f"error: {e}")
-    loop = LoopState(pending=pending)
+
+
+def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested):
+    loop = LoopState(pending=state.load(args.name))
     while True:
+        if not loop.pending and requested():
+            print("Drained. No new job will be claimed.")
+            return 0
         outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post)
+        sleep = retry if outcome.state.pending else idle
         if outcome.message:
             print(outcome.message, file=sys.stderr if outcome.stderr else None)
         if outcome.sleep is not None:
