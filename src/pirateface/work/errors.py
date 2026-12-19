@@ -7,6 +7,8 @@ class WorkUnreachable(WorkError):
     something the client cannot use, such as a 409 naming no lease. Not a job failure: the worker pauses and
     retries, escalating to a cap."""
 
+    allow_lapse = False  # An unconfirmed release needs a full lease interval without renewal.
+
 
 class LeaseLost(WorkError):
     """The build lost its lease: it lapsed, was taken away, or could not be renewed in time. The job goes

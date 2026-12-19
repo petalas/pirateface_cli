@@ -21,7 +21,13 @@ def _release(key, job, post=None):
     body with json.loads, so a 200 whose body is HTML from a proxy raises JSONDecodeError, and that is a
     ValueError, which none of the runner's arms catch. A refused job must still report its refusal."""
     with contextlib.suppress(Exception):
-        site.release(key, job["leaseId"], post=post)
+        status, answer = site.release(key, job["leaseId"], post=post)
+        if status in {204, 410}:
+            return True
+        return (
+            status == 200 and isinstance(answer, dict) and (answer.get("released") is True or answer.get("ok") is True)
+        )
+    return False
 
 
 def _process_job(
@@ -33,6 +39,7 @@ def _process_job(
     max_download_rate=None,
     connections=source.CONNECTIONS,
     *,
+    fresh=False,
     threads=1,
     post=None,
 ):
@@ -51,8 +58,17 @@ def _process_job(
     try:
         if not files:
             raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
-        source.ensure_public_repo(job["repoId"], job["revision"])
-        state.save(job, name)
+        if fresh:
+            state.save(job, name)
+        try:
+            source.ensure_public_repo(job["repoId"], job["revision"])
+        except WorkUnreachable as e:
+            if _release(key, job, post=post):
+                state.clear(name, files=False)
+            else:
+                e.allow_lapse = True
+                print("Could not confirm lease release; keeping the checkpoint.", file=sys.stderr)
+            raise
         plen = hybrid.piece_length(total)
         saved = checkpoint.load_progress(job, plen, not flag("PF_NO_BLOCK_PROOFS"), name)
 
@@ -188,7 +204,9 @@ def _work_once(
         raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}")
     if status != 200:
         raise user.SeedError(f"lease refused ({status}): {_said(job, 'request failed')}")
-    return _process_job(job, key, trackers, name, max_bytes, max_download_rate, connections, threads=threads, post=post)
+    return _process_job(
+        job, key, trackers, name, max_bytes, max_download_rate, connections, fresh=True, threads=threads, post=post
+    )
 
 
 def _resume_once(

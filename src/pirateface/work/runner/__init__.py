@@ -182,12 +182,18 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
             sys.exit(f"error: {e}")
         # None is a failed job: the site is down or busy, this lane still holds a lease, or the site offered
         # a row this run won't take. Pause and ask again, doubling up to the cap.
+        # Renewing sooner could keep an inaccessible repo leased indefinitely if release keeps failing.
+        lapse = isinstance(e, WorkUnreachable) and e.allow_lapse
+        pause = LEASE_HELD_PAUSE if lapse else backoff.seconds
+        message = (
+            f"error: {e}. Checking again in {pause} s." if lapse else f"error: {e}. Checking again in about {pause} s."
+        )
         return Outcome(
             NextAction.RETRY,
             LoopState(pending, backoff.escalate()),
-            message=f"error: {e}. Checking again in about {backoff.seconds} s.",
-            sleep=backoff.seconds,
-            spread=True,
+            message=message,
+            sleep=pause,
+            spread=not lapse,
             stderr=True,
         )
     except (OSError, RuntimeError) as e:
