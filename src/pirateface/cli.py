@@ -114,6 +114,11 @@ def _add_smart_seed_options(fl, budget_required=True):
         help="the Smart Seeding directory (default: a fleet subdirectory of the CLI's cache directory)",
     )
     fl.add_argument(
+        "--stats-dir",
+        metavar="PATH",
+        help="write live Smart Seeding JSON to PATH/smart-seed-PID.json every two seconds, outside --dir",
+    )
+    fl.add_argument(
         "--max-down",
         dest="max_down",
         type=_swarm_rate,
@@ -556,10 +561,14 @@ def _main():
                 sys.exit("error: --budget activates Smart Seeding; do not pass a model repo or folder")
             args.cmd = "smart-seed"
         elif (
-            args.dir is not None or args.max_down is not None or args.max_up is not None or args.unrecorded is not None
+            args.dir is not None
+            or args.max_down is not None
+            or args.max_up is not None
+            or args.unrecorded is not None
+            or args.stats_dir is not None
         ):
             sys.exit(
-                "error: --dir, --max-down, --max-up and --unrecorded require --budget: "
+                "error: --dir, --max-down, --max-up, --stats-dir and --unrecorded require --budget: "
                 "pf seed --budget SIZE activates Smart Seeding"
             )
 

@@ -59,6 +59,22 @@ An interrupted run resumes its private checkpoint while the lease is active. A n
 
 Run `pf <command> --help` for every flag.
 
+## Live Smart Seeding statistics
+
+Pass `--stats-dir` to `pf seed --budget` or `pf smart-seed` to get a local JSON snapshot every two seconds. Choose a private directory outside the seed directory.
+
+```sh
+pf seed --budget 200G --stats-dir ~/.cache/pirateface/stats
+# In another terminal, use the filename printed at startup:
+jq 'del(.torrents)' ~/.cache/pirateface/stats/smart-seed-12345.json
+```
+
+The CLI replaces `smart-seed-PID.json` atomically with owner-only permissions and removes it on normal exit. Check `pid` and `updated_at` before using a snapshot left by a crash. Timestamps are Unix seconds.
+
+Schema 1 reports `upload_Bps` and `download_Bps` in payload bytes per second, `peers` as connected peers summed across torrents, and `uploaded_bytes` and `downloaded_bytes` for this run. `ratio` is uploaded divided by downloaded, or `null` before the first download. `torrents` lists the same rates, peers and byte counters for each open infohash. Totals retain the last sample of removed torrents. Traffic between the last sample and removal can be missed.
+
+`phase` shows what the planner is doing. Uploads can continue while it waits. `next_plan_at` is the scheduled wake time or `null` during processing. `budget_skips`, `failures` and `stalls` count skipped files, failed fetches and timed-out fetches for the current or most recent plan. Snapshots contain infohashes, so keep them private.
+
 ## When a torrent is behind the listing
 
 A `.torrent` can be older than the revision Pirate Face lists. `pf download` and `pf seed` compare the two and print a `stale` line naming the listed revision and the files that differ. It is a warning only: a downloaded file that doesn't match Hugging Face's fingerprint still comes from Hugging Face.

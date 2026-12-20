@@ -20,6 +20,7 @@ from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import apply, heartbeat, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
+from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
     HeldFile,
     Store,
@@ -154,11 +155,16 @@ def run(args):
         held.load()
     except (OSError, StoreError) as e:
         sys.exit(f"error: could not use the Smart Seeding directory {fleet_dir}: {e}")
-    try:
-        _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask")
-    except OSError as e:
-        sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
     handles = {}
+    with reporting(args.stats_dir, fleet_dir, handles) as stats:
+        try:
+            _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask")
+        except OSError as e:
+            sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
+        _seed(args, fleet_dir, held, handles, stats)
+
+
+def _seed(args, fleet_dir, held, handles, stats):
     _resume_held(fleet_dir, held, handles)
     plan_box = {}
     live = _RateSnapshot(handles, plan_box)
@@ -176,20 +182,24 @@ def run(args):
             ("holding", f"{len(held.entries)} files"),
         ]
     )
-    _loop(args, fleet_dir, held, current, handles, live, plan_box)
+    _loop(args, fleet_dir, held, current, handles, live, plan_box, stats)
 
 
-def _loop(args, fleet_dir, held, current, handles, live, plan_box):
+def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats):
     backoff = BACKOFF_START
     while True:
         try:
-            _apply(args.budget, current, fleet_dir, held, handles)
+            _apply(args.budget, current, fleet_dir, held, handles, stats)
+            if stats:
+                stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots())
         except plan.Unavailable as e:
             print(
                 f"[pirateface] smart-seed: {e}; what is held stays seeded. Asking again in {backoff} s.",
                 file=sys.stderr,
             )
+            if stats:
+                stats.phase("retry", backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
@@ -199,6 +209,8 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box):
                 f"[pirateface] smart-seed: {e}; what is held stays seeded. Asking again in {backoff} s.",
                 file=sys.stderr,
             )
+            if stats:
+                stats.phase("retry", backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
@@ -206,19 +218,26 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box):
         current = nxt
         plan_box["plan"] = nxt  # the next beat sees the new plan's in-flight files
         heartbeat.send(args.budget, held.entries, live)  # a beat after every rotation
-        time.sleep(POLL_SECONDS * random.uniform(1 - JITTER, 1 + JITTER))
+        delay = POLL_SECONDS * random.uniform(1 - JITTER, 1 + JITTER)
+        if stats:
+            stats.phase("waiting", delay)
+        time.sleep(delay)
 
 
-def _apply(budget_bytes, current, fleet_dir, held, handles):
+def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
     _demote_unverified(fleet_dir, held, handles)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir)
+    if stats:
+        stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
         _evict(entry, fleet_dir, held, handles)
     for job in decision.jobs:
-        _fetch(job, fleet_dir, held, handles)
+        if stats:
+            stats.phase("fetching")
+        _fetch(job, fleet_dir, held, handles, stats)
         held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
     for repo_id, path, why in decision.skipped:
         print(f"[pirateface] smart-seed: skipped {repo_id} {path}: {why}")
@@ -355,7 +374,7 @@ def _evict(entry, fleet_dir, held, handles):
                 _get_session().remove_torrent(handle)
 
 
-def _fetch(job, fleet_dir, held, handles):
+def _fetch(job, fleet_dir, held, handles, stats=None):
     """Download one model's missing files, then record them. A model whose bytes did not arrive keeps
     whatever files did: libtorrent re-checks them on the next attempt instead of starting over. Placed
     files are recorded complete; files with partial bytes on disk are recorded as partials so the
@@ -366,12 +385,16 @@ def _fetch(job, fleet_dir, held, handles):
         partials = ()
         failed = False
     except FetchError as e:
+        if stats:
+            stats.failed(e)
         print(f"[pirateface] smart-seed: {e}; its held files are kept, asking again later")
         failed = True
         name = getattr(e, "torrent_name", None)
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
     except (RuntimeError, TimeoutError, OSError) as e:
+        if stats:
+            stats.failed(e)
         print(f"[pirateface] smart-seed: {model.repo_id}: {e}; its held files are kept, asking again later")
         failed = True
         name = getattr(e, "torrent_name", None)
