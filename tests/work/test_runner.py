@@ -3,15 +3,13 @@
     uv run --frozen python -m unittest discover -s tests -t . -p "*.py" -v
 
 Three callables are passed in, and the defaults are what production uses: `post` is every site call the loop
-makes, `sleep` is every pause, and `trackers_of` is where the tracker list comes from. Nothing inside the loop is
-patched, so these cases keep working when it is rearranged.
+makes, `sleep` is every pause, and `trackers_of` is where the tracker list comes from.
 
 What these cases hold: a lease the site says is still held waits out the lapse instead of polling inside it, a
 failed poll doubles its pause and a site answer resets it, an expired saved lease is dropped without losing the
 lane's hashed files, and --once reports instead of waiting.
 
-What they do not cover: anything past the poll boundary. A leased job's heartbeat, build and block proofs call
-the API directly, so reaching that needs a seam of its own.
+The torrent size tests stub the build and network calls that bypass the scripted site.
 """
 
 import contextlib
@@ -21,9 +19,12 @@ import pathlib
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
+from pirateface.config import MAX_UPLOAD_BYTES
 from pirateface.seed import user
 from pirateface.work import checkpoint, runner, state
+from pirateface.work.runner import jobs
 
 HELD = "6ad1f0c4-0c1e-4f8a-9a56-77f9a1c0b7d2"
 OTHER = "0b7c2d31-9f4e-4a1b-8c6d-5e2f1a0b9c8d"
@@ -107,6 +108,36 @@ class Loop(unittest.TestCase):
             runner.run(self.args, post=script, sleep=sleeps, trackers_of=lambda key: [])
         self.assertEqual(sleeps.seen, pauses)
         return sleeps
+
+    def torrent_job(self, size):
+        self.enterContext(mock.patch.object(jobs.source, "ensure_public_repo"))
+        self.enterContext(mock.patch.object(jobs, "Lease"))
+        self.enterContext(mock.patch.object(jobs.build, "build", return_value=(bytes(size), [], "hash")))
+        self.enterContext(mock.patch.object(jobs.proofs, "answer", return_value=None))
+        return 200, {"leaseId": HELD, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x", "size": 1}]}
+
+    def test_oversized_torrent_releases_then_polls_again(self):
+        script = Script(self.torrent_job(MAX_UPLOAD_BYTES + 1), (200, {}), (204, None))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.drive(script, [30, self.args.idle])
+        self.assertIn("3 MB upload limit", err.getvalue())
+        self.assertEqual(script.paths(), ["/api/work/lease"] * 3)
+        self.assertEqual(script.calls[1][1], {"leaseId": HELD, "release": True})
+        self.assertNotIn("leaseId", script.calls[2][1])
+        self.assertFalse(self.state_file.exists())
+
+    def test_oversized_torrent_once_reports_failure_without_waiting(self):
+        self.args.once = True
+        script = Script(self.torrent_job(MAX_UPLOAD_BYTES + 1), (200, {}))
+        with self.assertRaisesRegex(SystemExit, "3 MB upload limit"):
+            runner.run(self.args, post=script, sleep=self.fail, trackers_of=lambda key: [])
+        self.assertEqual(script.calls[-1][1], {"leaseId": HELD, "release": True})
+
+    def test_torrent_at_upload_limit_is_submitted(self):
+        self.args.once = True
+        script = Script(self.torrent_job(MAX_UPLOAD_BYTES), (200, {"ok": True, "status": "approved"}))
+        self.assertEqual(runner.run(self.args, post=script, sleep=self.fail, trackers_of=lambda key: []), 0)
+        self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/complete"])
 
     def test_a_held_lease_waits_it_out_then_asks_again(self):
         """The site says this account still holds a lease: wait past the lapse rather than poll inside it."""

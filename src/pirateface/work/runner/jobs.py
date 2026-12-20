@@ -5,7 +5,7 @@ import sys
 
 from pirateface import ui
 from pirateface._internal.skip import kept_files
-from pirateface.config import API, flag
+from pirateface.config import API, TORRENT_OVERSIZE_MESSAGE, flag
 from pirateface.seed import hybrid, proofs, user
 from pirateface.work import build, checkpoint, site, source, state
 from pirateface.work.errors import LeaseHeld, LeaseLost, Oversize, WorkError, WorkUnreachable
@@ -72,7 +72,8 @@ def _process_job(
                         lease=lease,
                         threads=threads,
                     )
-                    user.torrent_size_or_fail(data)
+                    if user.torrent_oversize(len(data)):
+                        raise WorkError(f"{job['repoId']}: {TORRENT_OVERSIZE_MESSAGE}")
                     block_proofs = proofs.answer(key, data, blocks)
                     return data, manifest, infohash, block_proofs
                 finally:
