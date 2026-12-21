@@ -155,7 +155,8 @@ def _open(url, headers, path, start, end, timeout, pause):
     for attempt in range(ATTEMPTS):
         try:
             return _open_once(url, headers, path, start, end, timeout)
-        except (urllib.error.URLError, TimeoutError) as e:  # HTTPError is a URLError
+        except (OSError, http.client.HTTPException) as e:
+            # urllib can raise RemoteDisconnected directly while waiting for the response headers.
             last = e
             delay = _retry_delay(e, attempt, path)
             if attempt < ATTEMPTS - 1:  # the last attempt has nothing left to wait for
