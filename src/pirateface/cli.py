@@ -454,10 +454,9 @@ def _main():
         "stores hashes and progress so an interrupted run can resume. Loops until stopped (Ctrl-C). "
         "With --seed --budget SIZE the files are also kept in the Smart Seeding directory and seeded.",
     )
+    w.add_argument("--once", action="store_true", help="take one job and exit")
     mode = w.add_mutually_exclusive_group()
-    mode.add_argument("--once", action="store_true", help="take one job and exit")
     mode.add_argument("--status", action="store_true", help="list local workers and their last activity")
-    w.add_argument("--log-json", action="store_true", help="emit worker events as JSON lines on stdout")
     mode.add_argument(
         "--allowance",
         action="store_true",
@@ -482,6 +481,7 @@ def _main():
         "(default: a fleet subdirectory of the CLI's cache directory)",
     )
     w.add_argument("--json", action="store_true", help="print --allowance or --status as JSON")
+    w.add_argument("--log-json", action="store_true", help="emit worker events as JSON lines on stdout")
     w.add_argument(
         "--hashing-threads",
         type=_hashing_threads,
@@ -495,7 +495,7 @@ def _main():
         action="store_true",
         help="discard this worker's saved piece and file hashes; the lease is kept",
     )
-    w.add_argument(
+    mode.add_argument(
         "--drain", action="store_true", help="stop the local worker selected by --name after its current job"
     )
     w.add_argument(
@@ -627,7 +627,7 @@ def _main():
     if args.cmd == "work" and args.drain:
         from pirateface.work import drain
 
-        if args.once or args.clear_progress or args.allowance or args.json:
+        if args.once or args.clear_progress or args.json or args.log_json:
             sys.exit("error: use --drain alone or with --name")
         try:
             return drain.request(args.name)
@@ -642,8 +642,8 @@ def _main():
         if args.status:
             from pirateface.work import control
 
-            if args.clear_progress:
-                sys.exit("error: --clear-progress requires starting a worker")
+            if args.once or args.clear_progress:
+                sys.exit("error: --status cannot be used with --once or --clear-progress")
             try:
                 return control.run(args)
             except OSError as e:

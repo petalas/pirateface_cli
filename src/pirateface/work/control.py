@@ -13,6 +13,7 @@ from typing import TextIO
 
 from pirateface.work import checkpoint, state
 
+SCHEMA = 1
 _REPO = re.compile(r"[\w.-]{1,96}/[\w.-]{1,96}", re.ASCII)
 current = ContextVar("worker_status")
 
@@ -65,7 +66,7 @@ class Lane:
         if self.events is not None:
             data.pop("run_id")
             try:
-                print(json.dumps(data), file=self.events, flush=True)
+                print(json.dumps({"schema": SCHEMA, **data}), file=self.events, flush=True)
             except (OSError, ValueError) as e:
                 # Prevent a second flush of a broken stdout pipe at interpreter shutdown.
                 with suppress(OSError, ValueError):
@@ -175,12 +176,12 @@ def _rows(selected):
             continue
         row = asdict(lane)
         row.pop("run_id")
-        yield dict(row, name=lane.name or "(unnamed)", active=_active(lane))
+        yield dict(row, active=_active(lane))
 
 
 def _summary(row):
     status = "running" if row["active"] else "stopped"
-    parts = [row["name"], status, row["phase"], row["repo"], row["error"]]
+    parts = [row["name"] or "(unnamed)", status, row["phase"], row["repo"], row["error"]]
     if row["bytes_total"]:
         parts.append(f"{row['bytes_done'] / row['bytes_total']:.1%}")
     if row["http_status"]:
@@ -197,7 +198,7 @@ def _summary(row):
 def run(args):
     rows = list(_rows(args.name))
     if args.json:
-        print(json.dumps({"lanes": rows}))
+        print(json.dumps({"schema": SCHEMA, "lanes": rows}))
     elif not rows:
         print("No local workers.")
     else:

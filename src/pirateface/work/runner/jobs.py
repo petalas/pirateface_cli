@@ -79,8 +79,7 @@ def _process_job(
             ("files", str(len(files)) + (f" (skipped {skipped})" if skipped else "")),
             ("size", ui.gb(total)),
             ("leased", job["repoId"]),
-        ],
-        stream=sys.stdout,
+        ]
     )
     try:
         if not files:
@@ -178,11 +177,12 @@ def _process_job(
         state.clear(name, files=True)
         if answer["status"] == "pending":
             lane.publish("pending", job["repoId"])
+            ui.aligned([("pending", job["repoId"]), ("infohash", infohash)])
         # already_listed: the same files are listed under another infohash, which the site returns.
-        if answer.get("status") == "already_listed":
+        elif answer["status"] == "already_listed":
             print(f"    Already listed: {API}/{job['repoId']} ({answer.get('infohash', '')})")
         else:
-            ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)], stream=sys.stdout)
+            ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)])
         if keep is not None:
             other = answer["status"] == "already_listed" and (answer.get("infohash") or infohash) != infohash
             keep.refused(infohash) if other else keep.finish()  # a torrent the site does not list has no swarm to seed

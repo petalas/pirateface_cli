@@ -161,17 +161,18 @@ def build(
     # All streams contribute to the same lease heartbeat and progress bar.
     progress_lock = threading.Lock()
 
+    def note(n):
+        lease.note(n)
+        if report is not None:
+            report(lease.done, total)
+
     def on_read(n):
         with progress_lock:
-            lease.note(n)
-            if report:
-                report(lease.done, total)
+            note(n)
             progress.update(n)
 
     def on_reuse(n):
-        lease.note(n)
-        if report:
-            report(lease.done, total)
+        note(n)
         ui.work_reuse(progress, n)
 
     def on_end(path, digest, size):

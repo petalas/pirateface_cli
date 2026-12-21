@@ -94,7 +94,21 @@ pf work --status                  # run in another terminal to see local workers
 pf work --status --name box-1 --json
 ```
 
-Status reads the local checkpoint directory. It needs no account key or network access. Status shows the last known phase, progress, retry delay and outcome for each worker that has run this version. A stopped worker keeps its last snapshot. JSON output omits lease IDs, account keys and server messages.
+`--status` reads the local checkpoint directory without an account key or network access. Use `--name` to select one worker. A stopped worker keeps its last snapshot.
+
+`--status --json` prints `{"schema": 1, "lanes": [...]}`. Each item describes one worker. The `active` field tells you whether that run still holds its lock. `--log-json` writes one event per line to stdout, with `"schema": 1` on every event. Human output goes to stderr. Both formats omit account keys, lease IDs and server messages.
+
+Status rows and events share these fields:
+
+| Field | Meaning |
+|---|---|
+| `name`, `repo` | Worker name or `null` for the unnamed worker, and the current repository or `null`. |
+| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `unconfirmed` or `failed`. |
+| `updated_at` | Unix time in seconds. Workers report each phase change and update progress about every ten seconds while hashing. |
+| `bytes_done`, `bytes_total` | Bytes processed, including reused hashes, and job size in bytes. Both start at zero. |
+| `retries`, `retry_seconds` | Retry count since the last idle, listed or pending result, and the scheduled wait or `null`. Ordinary failure delays vary by up to 25%. |
+| `error`, `http_status` | `lease_held`, `oversize`, `unreachable`, `work_failed` or `null`. The HTTP status is `null` when unavailable or `0` for a reported connection failure. |
+| `last_result`, `last_repo` | Most recent `listed`, `pending` or `unconfirmed` result and its repository. Both start as `null`. |
 
 ## Seeding what you build
 
