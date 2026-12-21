@@ -79,7 +79,7 @@ Use `pf work --hashing-threads N` (1–256, default 1) to download and hash up t
 
 An interrupted run resumes its private checkpoint while the lease is active. A new lease for the same revision and files can reuse it. The worker discards an invalid checkpoint and rebuilds from scratch. `pf work --clear-progress` discards the saved hashes while keeping the lease. `--name` keeps concurrent workers' checkpoints apart.
 
-The worker renews the lease while submitting a finished job and during submission retry delays. If the lease expires before Pirate Face confirms the result, the worker checks the public catalogue for an approved torrent matching the infohash, repository and revision. A match confirms availability. Only Pirate Face can confirm who got credit. An inconclusive lookup leaves the hashes available for reuse.
+The worker keeps sending renewal requests during submission and retry delays. If the lease expires before Pirate Face confirms the result, the worker checks the public catalogue for an approved torrent matching the infohash, repository and revision. A match confirms availability. Only Pirate Face can confirm who got credit. If the lookup is inconclusive, the worker keeps the hashes for a matching lease. Starting a different job replaces that checkpoint.
 
 When `pf smart-seed` restarts, libtorrent first checks the completed torrents it re-adds. During this check, disk activity can be high even if nothing is uploading. On a large seed directory, allow the check to finish before treating the lack of uploads as a stall.
 

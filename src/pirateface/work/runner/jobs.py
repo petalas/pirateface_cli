@@ -143,7 +143,7 @@ def _process_job(
         with contextlib.suppress(Exception):
             _release(key, job, post=post)
         raise
-    if status == 410:
+    if status in {404, 410}:
         return _reconcile(job, name, infohash)
     if site.transient(status):
         # The job is fully hashed at this point and its checkpoint is kept, so the next loop turn
