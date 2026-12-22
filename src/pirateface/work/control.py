@@ -12,9 +12,11 @@ from dataclasses import InitVar, asdict, dataclass, field
 from typing import TextIO
 
 from pirateface.work import checkpoint, state
+from pirateface.work.errors import LeaseHeld, Oversize, WorkError, WorkUnreachable
 
 SCHEMA = 1
 _REPO = re.compile(r"[\w.-]{1,96}/[\w.-]{1,96}", re.ASCII)
+_ERRORS = {LeaseHeld: "lease_held", Oversize: "oversize", WorkUnreachable: "unreachable"}
 current = ContextVar("worker_status")
 
 
@@ -52,7 +54,7 @@ class Lane:
         self.http_status = status
         self.phase = phase
         self.repo = repo if isinstance(repo, str) and _REPO.fullmatch(repo) else None
-        if phase in ("listed", "unconfirmed", "pending"):
+        if phase in ("listed", "pending", "refused", "unconfirmed"):
             self.last_result, self.last_repo = phase, self.repo
         self.retry_seconds = delay
         self.error = error
@@ -74,6 +76,15 @@ class Lane:
                 self.events = None
                 print(f"Worker event output disabled: {e}", file=sys.stderr)
 
+    def failure(self, exc, *, delay=None):
+        self.publish(
+            "failed" if delay is None else "retrying",
+            self.repo,
+            delay=delay,
+            error=_ERRORS.get(type(exc), "work_failed"),
+            status=exc.status if isinstance(exc, WorkError) else None,
+        )
+
     def progress(self, done, total):
         self.bytes_done, self.bytes_total = done, total
         if time.time() - self.updated_at >= 10:
@@ -89,10 +100,9 @@ def _remove_live(path):
 def running(name, events=None):
     lane = Lane(name, stream=events)
     # The checkpoint lock excludes other writers. Remove a marker left by a killed run.
-    with suppress(OSError):
-        previous = _snapshot(name)
-        if previous:
-            _remove_live(previous.live_path)
+    previous = _snapshot(name)
+    if previous:
+        _remove_live(previous.live_path)
     # Publish the run ID only after locking its private file. Readers never touch the checkpoint lock.
     with ExitStack() as stack:
         stack.callback(_remove_live, lane.live_path)
@@ -104,8 +114,8 @@ def running(name, events=None):
         token = current.set(lane)
         try:
             yield lane
-        except SystemExit:
-            lane.publish("failed", lane.repo, error="work_failed")
+        except (WorkError, SystemExit) as e:
+            lane.failure(e)
             raise
         finally:
             current.reset(token)
@@ -133,7 +143,7 @@ def _read(path):
     try:
         with path.open("rb") as stream:
             return json.loads(stream.read(4096))
-    except (FileNotFoundError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 

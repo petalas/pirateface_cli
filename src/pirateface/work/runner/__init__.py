@@ -130,6 +130,8 @@ def run(args, *, post=None, sleep=None, trackers_of=None, events=None):
             return _run_locked(
                 args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock, keep=keep
             )
+    except WorkError as e:
+        sys.exit(f"error: {e}")
     except state.CheckpointLocked:
         label = args.name or "default"
         sys.exit(f"error: worker {label} already has an active checkpoint lock; stop it or choose another --name")
@@ -145,13 +147,12 @@ def _keeper(args):
 
 
 def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep=None):
-    """Run one poll and turn its result into the next typed verdict. Exits via sys.exit on the failure paths
-    exactly as the loop always has; the loop owns the sleep and the print."""
+    """Run one poll. Let --once failures reach the status writer before converting them to CLI exits."""
     backoff = loop.backoff
     lane = control.current.get()
     try:
         if loop.pending:
-            listed = _resume_once(
+            result = _resume_once(
                 key,
                 trackers,
                 args.name,
@@ -163,12 +164,12 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
                 post=post,
                 keep=keep,
             )
-            if listed is None:
+            if result is None:
                 # The site answered, so the site is not unreachable: this saved lease cannot be kept
                 # (expired, refused, or not renewable). Reset the pause before asking for the next job.
                 return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
         else:
-            listed = _work_once(
+            result = _work_once(
                 key,
                 trackers,
                 args.name,
@@ -180,23 +181,16 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep
                 keep=keep,
             )
     except (WorkError, OSError, RuntimeError, user.SeedError) as e:
+        if args.once and isinstance(e, WorkError):
+            raise
         outcome = _failure(args, backoff, e)
-        error = {LeaseHeld: "lease_held", Oversize: "oversize", WorkUnreachable: "unreachable"}
-        lane.publish(
-            "retrying",
-            lane.repo,
-            delay=outcome.sleep,
-            error=error.get(type(e), "work_failed"),
-            status=409 if isinstance(e, LeaseHeld) else e.status,
-        )
+        lane.failure(e, delay=outcome.sleep)
         return outcome
-    return _result(args, lane, backoff, listed)
+    return _result(args, lane, backoff, result)
 
 
 def _failure(args, backoff, e):
     if isinstance(e, LeaseHeld):
-        if args.once:
-            sys.exit(f"error: {e}")
         # A lease poll may count as activity, so retrying inside the lapse can hold the lease open forever: wait
         # it out in one go, sending nothing, so the next poll cannot refresh it. There is no lease checkpoint to
         # carry here: one present at startup is resumed before the loop, so this arm only ever runs without one.
@@ -208,12 +202,7 @@ def _failure(args, backoff, e):
             stderr=True,
         )
     if isinstance(e, (WorkUnreachable, Oversize)):
-        try:
-            pending = state.load(args.name)
-        except OSError as state_error:
-            sys.exit(f"error: {state_error}")
-        if args.once:
-            sys.exit(f"error: {e}")
+        pending = state.load(args.name)
         # None is a failed job: the site is down or busy, this lane still holds a lease, or the site offered
         # a row this run won't take. Pause and ask again, doubling up to the cap.
         # Renewing sooner could keep an inaccessible repo leased indefinitely if release keeps failing.
@@ -236,8 +225,6 @@ def _failure(args, backoff, e):
         # kept; a traceback would only hide the cause. Run `pf work` again once the machine is back.
         sys.exit(f"error: {e}")
     if isinstance(e, WorkError):
-        if args.once:
-            sys.exit(f"error: {e}")
         # The lease is cleared and given back on a best-effort release, so the site may offer the same
         # row again at once. Pause before asking, the way the Oversize arm above already does: retrying
         # at once only spins. Both arms share `backoff`, so failures of either kind escalate together.
@@ -252,8 +239,8 @@ def _failure(args, backoff, e):
     sys.exit(f"error: {e}. The lease lapses after 10 minutes without renewal; the request then returns to the queue.")
 
 
-def _result(args, lane, backoff, listed):
-    if listed is None:
+def _result(args, lane, backoff, result):
+    if result is None:
         lane.publish("idle", delay=None if args.once else args.idle)
         if args.once:
             return Outcome(
@@ -265,12 +252,13 @@ def _result(args, lane, backoff, listed):
             message=f"Nothing queued. Checking again in {args.idle} s.",
             sleep=args.idle,
         )
-    if listed is False:
-        lane.publish("unconfirmed", lane.repo, delay=None if args.once else backoff.seconds)
+    unlisted = result.phase in ("refused", "unconfirmed")
+    delay = backoff.seconds if unlisted and not args.once else None
+    lane.publish(result.phase, lane.repo, delay=delay, status=result.http_status)
+    if unlisted:
         if args.once:
             return Outcome(NextAction.EXIT, LoopState(None, backoff.reset()), exit_code=1)
-        # A clean run that did not list the job (a refused complete, an expired saved lease): the site
-        # answered, so the pause resets only on a listed job. Pause before asking for the next job.
+        # The worker got no confirmation. Pause before asking for the next job.
         return Outcome(
             NextAction.RETRY,
             LoopState(None, backoff.escalate()),
@@ -279,9 +267,6 @@ def _result(args, lane, backoff, listed):
             spread=True,
             stderr=True,
         )
-    # A listed job answered the site: the pause resets.
-    if lane.phase != "pending":
-        lane.publish("listed", lane.repo)
     if args.once:
         return Outcome(NextAction.EXIT, LoopState(None, backoff.reset()), exit_code=0)
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))

@@ -27,10 +27,10 @@ class WorkerStatus(unittest.TestCase):
         os.environ.pop("PIRATEFACE_KEY", None)
         self.http = self.enterContext(mock.patch.object(OpenerDirector, "open", side_effect=AssertionError("offline")))
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, expected=0):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", ["pf", "work", *args]), redirect_stdout(out), redirect_stderr(err):
-            self.assertEqual(cli.main(), 0)
+            self.assertEqual(cli.main(), expected)
         return out.getvalue(), err.getvalue()
 
     def status(self, *args):
@@ -44,6 +44,9 @@ class WorkerStatus(unittest.TestCase):
         self.assertEqual(self.run_cli("--status"), ("No local workers.\n", ""))
         (self.directory / "work-status-broken.json").write_text("{")
         self.assertEqual(self.status(), [])
+        (self.directory / "work-status-unreadable.json").mkdir()
+        with control.running("box"):
+            self.assertEqual([row["name"] for row in self.status()], ["box"])
         self.http.assert_not_called()
 
     def test_stale_marker_does_not_make_a_stopped_worker_active(self):
@@ -99,7 +102,7 @@ class WorkerStatus(unittest.TestCase):
                 self.assertNotEqual(caught.exception.code, 0)
         self.http.assert_not_called()
 
-    def run_job(self, status, *flags):
+    def run_job(self, complete, *flags, expected=0):
         job = {
             "leaseId": "private-lease",
             "repoId": "org/model",
@@ -115,21 +118,24 @@ class WorkerStatus(unittest.TestCase):
                 stream.headers = {"Content-Range": "bytes 0-3/4"}
                 stream.geturl = lambda: url
                 return stream
+            code = 200
             if url.endswith("/api/work/lease"):
                 answer = {} if "leaseId" in json.loads(request.data) else job
             elif url.endswith("/api/work/complete"):
-                answer = {"ok": True, "status": status, "message": "private-message"}
+                code, answer = complete
+            elif "/api/torrents/" in url:
+                answer = {}  # no public listing to confirm an expired submission
             elif "/api/models/" in url or url.endswith("/api/trackers"):
                 answer = {}  # public repository and no extra trackers
             else:
                 self.fail(f"unexpected request: {url}")
             stream = io.BytesIO(json.dumps(answer).encode())
-            stream.status = 200
+            stream.status = code
             return stream
 
         self.http.side_effect = reply
         os.environ["PIRATEFACE_KEY"] = "pfct_private"
-        out, err = self.run_cli("--once", "-y", "--log-json", *flags)
+        out, err = self.run_cli("--once", "-y", "--log-json", *flags, expected=expected)
         self.assertIn("leased", err)
         events = [json.loads(line) for line in out.splitlines()]
         for event in events:
@@ -140,7 +146,7 @@ class WorkerStatus(unittest.TestCase):
         return events, err
 
     def test_log_json_keeps_the_job_summary_and_result_on_stderr(self):
-        events, err = self.run_job("approved")
+        events, err = self.run_job((200, {"ok": True, "status": "approved", "message": "private-message"}))
         self.assertIn("\n    listed ", err)
         self.assertEqual(
             [e["phase"] for e in events], ["starting", "polling", "verifying", "hashing", "submitting", "listed"]
@@ -149,10 +155,26 @@ class WorkerStatus(unittest.TestCase):
             self.assertIsNone(event["name"])
 
     def test_pending_review_is_not_reported_as_listed(self):
-        events, err = self.run_job("pending", "--name", "box")
+        events, err = self.run_job((200, {"ok": True, "status": "pending"}), "--name", "box")
         self.assertIn("\n    pending ", err)
         self.assertNotIn("\n    listed ", err)
         self.assertNotIn("listed", [event["phase"] for event in events])
         (row,) = self.status("--name", "box")
         self.assertEqual((row["phase"], row["last_result"]), ("pending", "pending"))
         self.assertEqual(events[-1]["name"], "box")
+
+    def test_refusal_is_distinct_from_an_unconfirmed_submission(self):
+        for reply, phase, status in (
+            ((422, {"error": "private-message"}), "refused", 422),
+            ((200, {"ok": False}), "refused", 200),
+            ((200, {}), "unconfirmed", None),
+            ((410, {}), "unconfirmed", None),
+        ):
+            with self.subTest(reply=reply):
+                events, _ = self.run_job(reply, expected=1)
+                (row,) = self.status()
+                self.assertFalse(row.pop("active"))
+                self.assertEqual(events[-1], {"schema": 1, **row})
+                self.assertEqual((row["phase"], row["http_status"]), (phase, status))
+                self.assertEqual((row["last_result"], row["last_repo"]), (phase, "org/model"))
+                self.assertIsNone(row["retry_seconds"])

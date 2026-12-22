@@ -103,12 +103,16 @@ Status rows and events share these fields:
 | Field | Meaning |
 |---|---|
 | `name`, `repo` | Worker name or `null` for the unnamed worker, and the current repository or `null`. |
-| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `unconfirmed` or `failed`. |
+| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `refused`, `unconfirmed` or `failed`. |
 | `updated_at` | Unix time in seconds. Workers report each phase change and update progress about every ten seconds while hashing. |
 | `bytes_done`, `bytes_total` | Bytes processed, including reused hashes, and job size in bytes. Both start at zero. |
 | `retries`, `retry_seconds` | Retry count since the last idle, listed or pending result, and the scheduled wait or `null`. Ordinary failure delays vary by up to 25%. |
 | `error`, `http_status` | `lease_held`, `oversize`, `unreachable`, `work_failed` or `null`. The HTTP status is `null` when unavailable or `0` for a reported connection failure. |
-| `last_result`, `last_repo` | Most recent `listed`, `pending` or `unconfirmed` result and its repository. Both start as `null`. |
+| `last_result`, `last_repo` | Most recent `listed`, `pending`, `refused` or `unconfirmed` result and its repository. Both start as `null`. |
+
+`refused` means the site rejected the submission. `http_status` gives the response code, for example `422`. `unconfirmed` means the worker could not determine the outcome, as can happen after a lease expires.
+
+With `--once`, errors that normally trigger `retrying` end the run as `failed`. The `error` and `http_status` stay the same and `retry_seconds` is `null`.
 
 ## Seeding what you build
 

@@ -2,6 +2,8 @@
 
 import contextlib
 import sys
+from dataclasses import dataclass
+from typing import Literal
 
 from pirateface import ui
 from pirateface._internal.skip import kept_files
@@ -12,6 +14,12 @@ from pirateface.work import build, checkpoint, control, site, source, state
 from pirateface.work.errors import LeaseHeld, LeaseLost, Oversize, WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 from pirateface.work.runner.helpers import _job_size, _said
+
+
+@dataclass(frozen=True)
+class JobResult:
+    phase: Literal["listed", "pending", "refused", "unconfirmed"]
+    http_status: int | None = None
 
 
 def _release(key, job, post=None):
@@ -49,7 +57,7 @@ def _reconcile(job, name, infohash, keep=None):
     if keep is not None:
         keep.finish() if listed else keep.unlisted(infohash)
     state.clear(name, files=listed)
-    return listed
+    return JobResult("listed" if listed else "unconfirmed")
 
 
 def _process_job(
@@ -175,8 +183,8 @@ def _process_job(
         and answer.get("status") in ("approved", "already_listed", "pending")
     ):
         state.clear(name, files=True)
-        if answer["status"] == "pending":
-            lane.publish("pending", job["repoId"])
+        pending = answer["status"] == "pending"
+        if pending:
             ui.aligned([("pending", job["repoId"]), ("infohash", infohash)])
         # already_listed: the same files are listed under another infohash, which the site returns.
         elif answer["status"] == "already_listed":
@@ -186,26 +194,19 @@ def _process_job(
         if keep is not None:
             other = answer["status"] == "already_listed" and (answer.get("infohash") or infohash) != infohash
             keep.refused(infohash) if other else keep.finish()  # a torrent the site does not list has no swarm to seed
-        return True
-    if status == 200:
-        # The site answered 200 but not with a listing: a refused job. Release the lease and clear the
-        # checkpoint, as the other refused paths do, so the next poll can take the next job; keeping the
-        # checkpoint would re-submit the refused lease forever.
-        if keep is not None:
-            plain = isinstance(answer, dict) and (answer.get("error") or answer.get("ok") is False)
-            keep.refused(infohash) if plain else keep.unlisted(infohash)
-        _release(key, job, post=post)
-        state.clear(name, files=True)
-        print(f"    Not listed (unexpected 200 body): {answer!r}")
-        return False
-    # A refused job: clear the checkpoint and release the lease, so the next poll can take the next job
-    # instead of holding this one for the lease's 10-minute lapse.
+        return JobResult("pending" if pending else "listed")
+    # An unexpected 200 body only proves refusal if it explicitly says so. In either case,
+    # release the lease and clear the checkpoint so we don't resubmit the same job forever.
+    refused = status != 200 or (isinstance(answer, dict) and (answer.get("error") or answer.get("ok") is False))
     if keep is not None:
-        keep.refused(infohash)
+        keep.refused(infohash) if refused else keep.unlisted(infohash)
     _release(key, job, post=post)
     state.clear(name, files=True)
-    print(f"    Not listed ({status}): {_said(answer, 'request failed')}")
-    return False
+    if status == 200:
+        print(f"    Not listed (unexpected 200 body): {answer!r}")
+    else:
+        print(f"    Not listed ({status}): {_said(answer, 'request failed')}")
+    return JobResult("refused", status) if refused else JobResult("unconfirmed")
 
 
 def _work_once(
@@ -220,7 +221,7 @@ def _work_once(
     post=None,
     keep=None,
 ):
-    """Take one new job. Returns None if none was queued, else True if listed, False if refused."""
+    """Take one new job. Returns its result, or None if no job was queued."""
     options = {"threads": threads, "post": post, "keep": keep}
     control.current.get().publish("polling")
     status, job = site.lease(key, name, max_bytes, post=post)
@@ -238,12 +239,14 @@ def _work_once(
             if resumed is None:
                 # The saved lease expired between the 409 and renew. Let the main loop pause and ask for the next
                 # job; retrying at once would spin.
-                return False
+                return JobResult("unconfirmed")
             return resumed
         if lease_id is None:
             # 409 without a lease this client can name: nothing to wait out, so keep the shared curve.
             raise WorkUnreachable(f"lease refused (409): {_said(job, 'lease already held')}", status=status)
-        raise LeaseHeld(f"lease refused (409): {_said(job, 'lease already held')}; no checkpoint here names it")
+        raise LeaseHeld(
+            f"lease refused (409): {_said(job, 'lease already held')}; no checkpoint here names it", status=status
+        )
     if site.transient(status):
         raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}", status=status)
     if status != 200:

@@ -98,7 +98,7 @@ def _lease(key, job, total, name, lease):
         # returns 0, instead of riding out the grace window before streaming.
         time.sleep(2)
         if lease.renew() == 0:
-            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}")
+            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}", status=0)
     lease.start()
     return lease
 
